@@ -175,8 +175,8 @@ described in [Promotion held back](#promotion-held-back).
 
 #### Promotion held back
 
-During a switchover, the previous primary shuts down cleanly and leaves its
-final position on the lease. The replica that is about to become the primary
+During a switchover, the previous primary normally shuts down cleanly and leaves
+its final position on the lease. The replica that is about to become the primary
 compares its own position with it. If the replica is missing some of that WAL,
 it does not promote yet, so that no transactions are lost. The cluster has no
 primary in the meantime, and the promotion goes ahead as soon as the missing WAL
@@ -207,6 +207,53 @@ new primary is missing stay on the previous timeline and cannot follow it.
 See [Rebuilding a Diverged Replica](failure_modes.md#rebuilding-a-diverged-replica)
 to bring them back.
 :::
+
+#### When a switchover can lose data
+
+The check described above works only when the previous primary leaves its final
+position on the lease (state `shut down`). The replica then knows exactly what
+it must have received before it promotes.
+
+When the final position is missing, the replica cannot check anything. It
+promotes without waiting, as in a failover. If the WAL reached the replica,
+nothing is lost. If some of it exists only on the previous primary, that data is
+lost. This happens, for example, when:
+
+- the shutdown checkpoint does not complete within `.spec.switchoverDelay`, so
+  an immediate shutdown is issued before PostgreSQL reaches the `shut down`
+  state
+- the previous primary does not publish its final position before the new
+  primary takes the lease over, which happens about
+  `.spec.primaryLease.leaseDurationSeconds` (15 seconds by default) after the
+  last lease renewal, for example on very slow storage. The new primary then
+  treats the previous primary as failed
+
+A timeout after the shutdown checkpoint, while the WAL is still being sent or
+archived, does not remove the check. The replica is compared with the final
+position and, if it is behind, the promotion is held back until the missing WAL
+arrives or you act, as described in [Promotion held back](#promotion-held-back).
+
+This case does not raise a `PromotionHeldBack` event. The trace is a warning in
+the log of the instance manager of the new primary, for example:
+
+```text
+The previous primary did not leave a final position on the primary lease, proceeding with the promotion
+```
+
+Removing the `cnpg.io/position` annotation, as described in
+[Promotion held back](#promotion-held-back), also skips the check. It is logged
+at the info level, as "The primary lease has no position of the previous
+primary".
+
+When the positions can be compared, the log line also shows at least how much
+WAL the new primary is missing (`possiblyMissingBytes`). The real amount can be
+larger, and the value can be 0.
+
+The WAL archive is the only source the promotion waits for. Synchronous
+replication reduces the risk, but the promotion does not check it, and the new
+primary is not necessarily the synchronous standby that has the data. The
+[failover quorum](#failover-quorum-quorum-based-failover) applies to failovers
+only, not to a switchover.
 
 ### Tuning the primary lease
 
@@ -246,6 +293,12 @@ underlying Kubernetes leader election.
 These timings also set how fast an isolated primary stops. See
 [Primary Isolation](instance_manager.md#primary-isolation) for the margin to
 keep between them and the isolation check `requestTimeout`.
+:::
+
+:::warning
+The termination grace period of the liveness probe does not follow these
+timings. If you change `leaseDurationSeconds`, review it as described in
+[Termination grace period of the liveness probe](instance_manager.md#termination-grace-period-of-the-liveness-probe).
 :::
 
 :::note
@@ -377,13 +430,14 @@ messages. The WAL receivers on the replicas stay connected, and the failover
 waits for them, so no replica is promoted. To recover, enable
 the
 [kubelet systemd watchdog](https://kubernetes.io/docs/reference/node/systemd-watchdog/)
-(`WatchdogSec`, for example `15s`, in the kubelet unit) and set
-`.spec.probes.liveness.terminationGracePeriodSeconds` to a short value, for
-example `30`. systemd restarts the hung kubelet, which fails the liveness probe
-and kills the container when the probe grace period ends. Without this value,
-the kill waits for the pod grace period (`.spec.stopDelay`, 1800 seconds by
-default). Check that `systemctl show kubelet -p WatchdogUSec` shows the value
-you set.
+(`WatchdogSec`, for example `15s`, in the kubelet unit). systemd restarts the
+hung kubelet, which fails the liveness probe and kills the container when the
+probe grace period ends. That period is 5 seconds by default, so the kill does
+not wait for the pod grace period (`.spec.stopDelay`, 1800 seconds by default).
+See
+[Termination grace period of the liveness probe](instance_manager.md#termination-grace-period-of-the-liveness-probe)
+to change it. Check that `systemctl show kubelet -p WatchdogUSec` shows the
+value you set.
 
 ## Failover Quorum (Quorum-based Failover)
 
@@ -459,6 +513,16 @@ takes precedence over the `Cluster` spec option:
     future release.
 :::
 
+:::warning
+    The `*` wildcard cannot be listed in `standbyNamesPre` or `standbyNamesPost`
+    together with failover quorum. The quorum check needs to know exactly which
+    standbys can acknowledge a commit, but PostgreSQL lets any standby match
+    `*`, so the set of possible standbys is unbounded and the operator cannot
+    evaluate the quorum rule. The admission webhook rejects it on new clusters
+    and on updates that introduce it, and warns about clusters that already use
+    it.
+:::
+
 ### How it works
 
 Before promoting a replica to primary, the operator performs a quorum check,
@@ -501,10 +565,27 @@ checks. It is used to track the latest known configuration of the synchronous
 replication.
 
 :::info[Important]
-    Users should not modify the `FailoverQuorum` resource directly. During
-    PostgreSQL configuration changes, when it is not possible to determine the
-    configuration, the `FailoverQuorum` resource will be reset, preventing any
-    failover until the new configuration is applied.
+    Users should not modify the `FailoverQuorum` resource directly.
+
+    The primary empties the resource before it reloads the PostgreSQL
+    configuration, and after a promotion, because it cannot tell which
+    replicas the transactions wait for. No failover is allowed while the
+    resource is empty. The primary fills it again in this order:
+
+    1. It reloads the configuration, if it changed.
+    2. It requests a checkpoint, unless it already did so since synchronous
+       replication was enabled. PostgreSQL may apply the new configuration
+       to committing transactions only when the checkpoint in progress
+       ends. Before that, a transaction can be acknowledged without waiting
+       for the replicas.
+    3. It reads its current WAL position.
+    4. Every second, it checks how many of the synchronous replicas have
+       flushed that position, for example while they catch up with a newly
+       promoted primary. When there are at least as many as the configured
+       synchronous number, it lists them in the resource.
+
+    The wait does not need write traffic: on an idle cluster the replicas
+    already have that position.
 :::
 
 The `FailoverQuorum` resource works in conjunction with PostgreSQL synchronous
