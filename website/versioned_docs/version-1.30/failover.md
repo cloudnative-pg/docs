@@ -369,6 +369,16 @@ takes precedence over the `Cluster` spec option:
     future release.
 :::
 
+:::warning
+    The `*` wildcard cannot be listed in `standbyNamesPre` or `standbyNamesPost`
+    together with failover quorum. The quorum check needs to know exactly which
+    standbys can acknowledge a commit, but PostgreSQL lets any standby match
+    `*`, so the set of possible standbys is unbounded and the operator cannot
+    evaluate the quorum rule. The admission webhook rejects it on new clusters
+    and on updates that introduce it, and warns about clusters that already use
+    it.
+:::
+
 ### How it works
 
 Before promoting a replica to primary, the operator performs a quorum check,
@@ -411,10 +421,31 @@ checks. It is used to track the latest known configuration of the synchronous
 replication.
 
 :::info[Important]
-    Users should not modify the `FailoverQuorum` resource directly. During
-    PostgreSQL configuration changes, when it is not possible to determine the
-    configuration, the `FailoverQuorum` resource will be reset, preventing any
-    failover until the new configuration is applied.
+    Users should not modify the `FailoverQuorum` resource directly.
+
+    The primary empties the resource after a promotion, and before it
+    reloads a PostgreSQL configuration that changes the method, the number
+    or the set of the synchronous replicas, because it cannot tell which
+    replicas the transactions wait for. A reload that changes none of
+    them leaves the resource as it is: for example, one that only changes
+    the order of the replicas of the `first` method after one of them
+    restarted. No failover is allowed while the resource is empty. The
+    primary fills it again in this order:
+
+    1. It reloads the configuration, if it changed.
+    2. It requests a checkpoint, unless it already did so since synchronous
+       replication was enabled. PostgreSQL may apply the new configuration
+       to committing transactions only when the checkpoint in progress
+       ends. Before that, a transaction can be acknowledged without waiting
+       for the replicas.
+    3. It reads its current WAL position.
+    4. Every second, it checks how many of the synchronous replicas have
+       flushed that position, for example while they catch up with a newly
+       promoted primary. When there are at least as many as the configured
+       synchronous number, it lists them in the resource.
+
+    The wait does not need write traffic: on an idle cluster the replicas
+    already have that position.
 :::
 
 The `FailoverQuorum` resource works in conjunction with PostgreSQL synchronous
