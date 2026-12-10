@@ -144,7 +144,7 @@ kubectl get pods -l cnpg.io/cluster=<CLUSTER>
 By default, the operator will install the latest available minor version
 of the latest major version of PostgreSQL when the operator was released.
 You can override this by setting the `imageName` key in the `spec` section of
-the `Cluster` definition. For example, to install PostgreSQL 13.6:
+the `Cluster` definition. For example, to install PostgreSQL 15.15:
 
 ```yaml
 apiVersion: postgresql.cnpg.io/v1
@@ -153,14 +153,14 @@ metadata:
    # [...]
 spec:
    # [...]
-   imageName: ghcr.io/cloudnative-pg/postgresql:13.6
+   imageName: ghcr.io/cloudnative-pg/postgresql:15.15-minimal-trixie
    #[...]
 ```
 
 :::info[Important]
     The immutable infrastructure paradigm requires that you always
     point to a specific version of the container image.
-    Never use tags like `latest` or `13` in a production environment
+    Never use tags like `latest` or `15` in a production environment
     as it might lead to unpredictable scenarios in terms of update
     policies and version consistency in the cluster.
     For strict deterministic and repeatable deployments, you can add the digests
