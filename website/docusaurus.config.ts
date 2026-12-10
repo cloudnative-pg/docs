@@ -6,7 +6,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 
 const versionsConfig = require('./versions_config.json') as Record<string, import('@docusaurus/plugin-content-docs').VersionOptions>;
 
-const lastVersion = '1.30';
+const lastVersion = '1.31';
 
 const config: Config = {
   title: 'CloudNativePG',
