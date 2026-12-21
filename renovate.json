@@ -25,6 +25,13 @@
         "website/package-lock.json"
       ],
       "groupName": "documentation dependencies"
+    },
+    {
+      "description": "Pinned by an npm override. Renovate's npm install conflicts with it. lockFileMaintenance updates it.",
+      "matchPackageNames": [
+        "serialize-javascript"
+      ],
+      "enabled": false
     }
   ]
 }
